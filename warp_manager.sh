@@ -22,6 +22,7 @@ WARP_CONF="/etc/wireguard/warp.conf"
 STREAM_CONF="/etc/wireguard/warp_stream.conf"
 COOKIE_CACHE="/etc/wireguard/disney_cookies.txt"
 KEEPALIVE_CONF="/etc/wireguard/warp_keepalive.conf"
+NETWORKD_DROPIN="/etc/systemd/networkd.conf.d/99-keep-wireguard.conf"
 HY2_DEFAULT_CONF="/etc/hysteria/config.yaml"
 UA_BROWSER="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
@@ -336,17 +337,20 @@ check_hy2_ai_status() {
     if [[ ! -f "$hy2_conf" ]]; then
         echo "$(color_echo yellow " Hysteria2 分流状态: 未检测到配置文件 ⚪")"
     elif grep -q '# \[WARP-' "$hy2_conf" 2>/dev/null; then
-        local has_ai=0 has_stream=0
+        local has_ai=0 has_stream=0 mode_hint=""
         grep -q '# \[WARP-AI\]' "$hy2_conf" 2>/dev/null && has_ai=1
         grep -q '# \[WARP-STREAM\]' "$hy2_conf" 2>/dev/null && has_stream=1
+        if awk '/name:[ \t]*warp_v6/{f=1} f && /mode:/{print $2; exit}' "$hy2_conf" 2>/dev/null | grep -qx '6'; then
+            mode_hint=" $(color_echo yellow "[旧版 mode:6，建议进 13 重新应用升级 mode:64]")"
+        fi
         if [[ $has_ai -eq 1 && $has_stream -eq 1 ]]; then
-            echo "$(color_echo green " Hysteria2 分流状态: 已启用 (AI + 流媒体 -> IPv6) ✅")"
+            echo "$(color_echo green " Hysteria2 分流状态: 已启用 (AI + 流媒体 -> IPv6) ✅")${mode_hint}"
         elif [[ $has_ai -eq 1 ]]; then
-            echo "$(color_echo green " Hysteria2 分流状态: 已启用 (仅 AI -> IPv6) ✅")"
+            echo "$(color_echo green " Hysteria2 分流状态: 已启用 (仅 AI -> IPv6) ✅")${mode_hint}"
         elif [[ $has_stream -eq 1 ]]; then
-            echo "$(color_echo green " Hysteria2 分流状态: 已启用 (仅流媒体 -> IPv6) ✅")"
+            echo "$(color_echo green " Hysteria2 分流状态: 已启用 (仅流媒体 -> IPv6) ✅")${mode_hint}"
         else
-            echo "$(color_echo green " Hysteria2 分流状态: 已启用 ✅")"
+            echo "$(color_echo green " Hysteria2 分流状态: 已启用 ✅")${mode_hint}"
         fi
     else
         echo "$(color_echo red " Hysteria2 分流状态: 未启用 ❌")"
@@ -538,7 +542,76 @@ EOF
     chmod 600 "$STREAM_CONF"
 }
 
-# --- 内置守护进程模式 (消除重复代码，动态热加载配置) ---
+# --- 路由保护与内置守护进程模式 (消除重复代码，动态热加载配置) ---
+
+# 检查 wg-quick 注入的 IPv6 策略路由规则是否完好（防止被 systemd-networkd 等外部服务清空）
+check_warp_policy_rule() {
+    local iface="${1:-warp}"
+    local fwmark
+    fwmark=$(wg show "$iface" fwmark 2>/dev/null || echo "")
+    if [[ -n "$fwmark" && "$fwmark" != "off" ]]; then
+        ip -6 rule show 2>/dev/null | grep -q "fwmark" || return 1
+    fi
+    return 0
+}
+
+# 防止 systemd-networkd 重启（如 unattended-upgrades 系统自动更新）清空 wg-quick 的 IPv6 策略路由 (table 51820)
+ensure_networkd_keep_wireguard() {
+    if ! is_systemd; then
+        return 0
+    fi
+    if ! systemctl is-active --quiet systemd-networkd.service 2>/dev/null && \
+       ! systemctl is-enabled --quiet systemd-networkd.service 2>/dev/null && \
+       [[ ! -f /etc/systemd/networkd.conf ]]; then
+        return 0
+    fi
+
+    local need_write=0
+    if [[ ! -f "$NETWORKD_DROPIN" ]] || \
+       ! grep -q '^ManageForeignRoutingPolicyRules=no' "$NETWORKD_DROPIN" 2>/dev/null || \
+       ! grep -q '^ManageForeignRoutes=no' "$NETWORKD_DROPIN" 2>/dev/null; then
+        need_write=1
+    fi
+
+    if [[ $need_write -eq 1 ]]; then
+        mkdir -p /etc/systemd/networkd.conf.d
+        cat > "$NETWORKD_DROPIN" <<'EOF'
+[Network]
+ManageForeignRoutingPolicyRules=no
+ManageForeignRoutes=no
+EOF
+        chmod 644 "$NETWORKD_DROPIN"
+        if systemctl is-active --quiet systemd-networkd.service 2>/dev/null; then
+            local warp_was_up=0
+            ip link show warp >/dev/null 2>&1 && warp_was_up=1
+            systemctl restart systemd-networkd.service 2>/dev/null || true
+            if [[ $warp_was_up -eq 1 && -f "$WARP_CONF" ]] && ! check_warp_policy_rule "warp"; then
+                wg-quick down warp >/dev/null 2>&1 || true
+                sleep 1
+                wg-quick up warp >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+}
+
+# 轻量级检查 WARP 接口、内核 IPv6 策略路由与隧道连通性（不请求流媒体接口，防风控）
+check_warp_tunnel_healthy() {
+    local iface="${1:-warp}"
+    local nic="--interface $iface"
+
+    ip link show "$iface" >/dev/null 2>&1 || return 1
+    check_warp_policy_rule "$iface" || return 1
+
+    local ip
+    ip=$(get_warp_ipv6_ip "$nic")
+    if [[ -n "$ip" && "$ip" != "不可用" ]]; then
+        return 0
+    fi
+    # 单次探测失败后间隔 3 秒复核一次，避免偶发瞬时丢包误刷已解锁的好 IP
+    sleep 3
+    ip=$(get_warp_ipv6_ip "$nic")
+    [[ -n "$ip" && "$ip" != "不可用" ]]
+}
 
 run_stream_daemon() {
     local iface="warp"
@@ -547,11 +620,14 @@ run_stream_daemon() {
     local max_consec_fails=10
     local pause_on_many_fails=1800
     local sleep_when_unlocked=1800
+    local heartbeat_interval=60
     local log_prefix="[WARP-STREAM]"
     local fail_count=0
     local current_ipv6=""
 
     log_msg() { echo "$(date '+%F %T') ${log_prefix} $*"; }
+
+    ensure_networkd_keep_wireguard
 
     while true; do
         # 每轮循环动态加载配置文件，菜单 [11] 修改 Telegram 配置后立即生效
@@ -565,9 +641,9 @@ run_stream_daemon() {
             source "$STREAM_CONF"
         fi
 
-        # 检查接口连通性并获取当前 IPv6（单次探测复用，避免重复请求）
+        # 检查接口连通性、内核策略路由并获取当前 IPv6（单次探测复用，避免重复请求）
         current_ipv6=""
-        if ip link show "$iface" >/dev/null 2>&1; then
+        if ip link show "$iface" >/dev/null 2>&1 && check_warp_policy_rule "$iface"; then
             current_ipv6=$(get_warp_ipv6_ip "$nic")
         fi
 
@@ -635,7 +711,23 @@ run_stream_daemon() {
                 send_telegram_msg "✅ WARP 已成功解锁：IPv6=$current_ipv6 | $status_summary | 时间=$(date '+%F %T')" "$TG_TOKEN" "$TG_CHAT_ID" "$TG_API_BASE" 3
             fi
             fail_count=0
-            sleep "$sleep_when_unlocked"
+            # 分段休眠：每 60 秒执行一次轻量级路由与隧道心跳（不请求流媒体，防风控），断流后 60 秒内自愈
+            local waited=0
+            local step
+            while (( waited < sleep_when_unlocked )); do
+                step=$heartbeat_interval
+                if (( sleep_when_unlocked - waited < step )); then
+                    step=$(( sleep_when_unlocked - waited ))
+                fi
+                sleep "$step"
+                waited=$(( waited + step ))
+                if (( waited < sleep_when_unlocked )); then
+                    if ! check_warp_tunnel_healthy "$iface"; then
+                        log_msg "⚠️ 心跳巡检检测到 WARP IPv6 断流或策略路由丢失，立即唤醒自愈..."
+                        break
+                    fi
+                fi
+            done
         fi
     done
 }
@@ -649,13 +741,11 @@ run_keepalive_daemon() {
     fi
     [[ ! "$interval" =~ ^[0-9]+$ || "$interval" -lt 10 ]] && interval=60
 
+    ensure_networkd_keep_wireguard
+
     while true; do
-        local ip=""
-        if ip link show warp >/dev/null 2>&1; then
-            ip=$(get_warp_ipv6_ip "--interface warp")
-        fi
-        if [[ -z "$ip" || "$ip" == "不可用" ]]; then
-            echo "$(date '+%F %T') [WARP-MONITOR] 检测到 WARP 接口异常，正在执行重启..."
+        if ! check_warp_tunnel_healthy "warp"; then
+            echo "$(date '+%F %T') [WARP-MONITOR] 检测到 WARP 接口或策略路由异常，正在执行重启..."
             wg-quick down warp 2>/dev/null || true
             sleep 2
             wg-quick up warp 2>/dev/null || true
@@ -745,6 +835,7 @@ show_menu() {
     echo " 12) 查看 / 绑定 WARP+ 授权密钥 (License Key)"
     echo " 13) 一键配置 Hysteria2 (hy2) AI 与流媒体分流走 IPv6"
     echo "  r) 立即刷新看板 IP 状态缓存"
+    echo "  u) 在线更新管理脚本至最新版本"
     echo ""
     echo "  0) 退出"
     echo "============================================================"
@@ -869,6 +960,8 @@ install_warp() {
         return
     fi
 
+    ensure_networkd_keep_wireguard
+
     color_echo green "=== 启用 WireGuard warp 接口 ==="
     if wg-quick up warp; then
         color_echo green "WARP 接口已成功启动！"
@@ -898,6 +991,7 @@ EOF
 # 2. 手动刷新 WARP 接口并获取新 IP
 refresh_warp_ip() {
     color_echo green "=== 正在刷新 WARP 接口以轮换出口 IPv6 ==="
+    ensure_networkd_keep_wireguard
     if ! ip link show warp >/dev/null 2>&1; then
         color_echo yellow "warp 接口当前未运行，尝试启动..."
         wg-quick up warp 2>/dev/null || { color_echo red "启动失败，请先通过选项 [1] 进行安装配置！"; read -r -p "按回车返回菜单..."; return; }
@@ -943,7 +1037,7 @@ uninstall_warp_interface() {
     elif is_openrc; then
         rm -f /etc/local.d/warp.start
     fi
-    rm -f "$WARP_CONF" "$COOKIE_CACHE" "$KEEPALIVE_CONF"
+    rm -f "$WARP_CONF" "$COOKIE_CACHE" "$KEEPALIVE_CONF" "$NETWORKD_DROPIN"
     rm -rf "$WGCF_DIR"
     invalidate_status_cache
     color_echo green "WARP 网络接口及配置文件已彻底卸载"
@@ -1475,6 +1569,7 @@ config_hy2_ai_routing() {
 
     case "$hy_op" in
         1|2|3)
+            ensure_networkd_keep_wireguard
             ensure_hy2_geosite "$hy2_dir" "no"
             setup_geosite_auto_update
 
@@ -1502,7 +1597,7 @@ outbounds:
   - name: warp_v6
     type: direct
     direct:
-      mode: 6
+      mode: 64
 
 acl:
 EOF
@@ -1621,27 +1716,118 @@ case "${1:-}" in
         ;;
 esac
 
-# --- 初始化环境与快捷命令 ---
+# --- 脚本更新、初始化环境与快捷命令 ---
+
+restart_active_warp_daemons() {
+    local svc
+    for svc in "$STREAM_SERVICE_NAME" "$SERVICE_NAME"; do
+        if service_is_active "$svc"; then
+            if is_systemd; then
+                systemctl restart "$svc" >/dev/null 2>&1 || true
+            elif is_openrc; then
+                rc-service "${svc%.service}" restart >/dev/null 2>&1 || true
+            fi
+        fi
+    done
+}
+
+# 校验语法并原子替换脚本文件（避免覆盖写入时破坏运行中守护进程的字节偏移）
+# 返回值: 0=已更新覆盖, 2=内容一致无需更新, 1=校验或写入失败
+install_script_atomically() {
+    local src_file="$1"
+    local dest_file="$2"
+    [[ ! -s "$src_file" ]] && return 1
+    head -n 1 "$src_file" 2>/dev/null | grep -q '^#!/bin/bash' || return 1
+    bash -n "$src_file" 2>/dev/null || return 1
+
+    if [[ -s "$dest_file" ]] && cmp -s "$src_file" "$dest_file" 2>/dev/null; then
+        chmod +x "$dest_file" 2>/dev/null || true
+        return 2
+    fi
+
+    local tmp_dest="${dest_file}.tmp.$$"
+    if cp -f "$src_file" "$tmp_dest" 2>/dev/null; then
+        chmod +x "$tmp_dest" 2>/dev/null || true
+        if mv -f "$tmp_dest" "$dest_file" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    rm -f "$tmp_dest"
+    return 1
+}
+
+download_latest_script() {
+    local out_file="$1"
+    if curl -fsSL --max-time 12 "$SCRIPT_URL" -o "$out_file" 2>/dev/null && head -n 1 "$out_file" 2>/dev/null | grep -q '^#!/bin/bash'; then
+        return 0
+    elif curl -fsSL --max-time 12 "${MIRROR_PREFIX}${SCRIPT_URL}" -o "$out_file" 2>/dev/null && head -n 1 "$out_file" 2>/dev/null | grep -q '^#!/bin/bash'; then
+        return 0
+    elif wget -q --timeout=12 -O "$out_file" "$SCRIPT_URL" 2>/dev/null && head -n 1 "$out_file" 2>/dev/null | grep -q '^#!/bin/bash'; then
+        return 0
+    fi
+    rm -f "$out_file"
+    return 1
+}
+
+update_manager_script() {
+    color_echo green "=== 正在检查并拉取最新版本的管理脚本 ==="
+    local installed_path="/usr/local/bin/warp_manager.sh"
+    local tmp_dl="/tmp/warp_manager.upd.$$"
+
+    if ! download_latest_script "$tmp_dl"; then
+        color_echo red "❌ 下载最新脚本失败，请检查网络连接或 GitHub 访问状态。"
+        read -r -p "按回车返回菜单..."
+        return
+    fi
+
+    local rc=0
+    install_script_atomically "$tmp_dl" "$installed_path" || rc=$?
+    rm -f "$tmp_dl"
+
+    if [[ $rc -eq 0 ]]; then
+        ensure_networkd_keep_wireguard
+        restart_active_warp_daemons
+        color_echo green "✅ 脚本已成功更新至最新版本，后台运行中的守护进程已平滑重载！"
+        sleep 1
+        exec bash "$installed_path"
+    elif [[ $rc -eq 2 ]]; then
+        ensure_networkd_keep_wireguard
+        color_echo green "✅ 当前已是最新版本，无需更新。"
+        read -r -p "按回车返回菜单..."
+    else
+        color_echo red "❌ 新脚本语法校验或原子写入失败，已安全保留当前版本。"
+        read -r -p "按回车返回菜单..."
+    fi
+}
 
 init_environment() {
     mkdir -p /usr/local/bin
     local script_source="${BASH_SOURCE[0]:-}"
     local installed_path="/usr/local/bin/warp_manager.sh"
 
-    # 若通过本地普通文件执行，直接同步到 /usr/local/bin/warp_manager.sh
+    # 若已配置过 WARP，自动补齐 systemd-networkd 策略路由防清理保护
+    if [[ -f "$WARP_CONF" ]]; then
+        ensure_networkd_keep_wireguard
+    fi
+
+    # 若通过本地普通文件执行，原子同步到 /usr/local/bin/warp_manager.sh
     if [[ -n "$script_source" && -f "$script_source" && ! "$script_source" =~ ^/dev/fd/ && ! "$script_source" =~ ^/proc/ ]]; then
         local full_path
         full_path=$(readlink -f "$script_source" 2>/dev/null || echo "$script_source")
         if [[ "$full_path" != "$installed_path" ]]; then
-            cp -f "$full_path" "$installed_path" 2>/dev/null || true
-            chmod +x "$installed_path" 2>/dev/null || true
+            if install_script_atomically "$full_path" "$installed_path"; then
+                restart_active_warp_daemons
+            fi
         fi
-    elif [[ ! -s "$installed_path" ]]; then
-        # 若通过 bash <(curl ...) 或 wget -qO- ... | bash 管道运行，自动持久化脚本到 /usr/local/bin
-        curl -fsSL --max-time 10 "$SCRIPT_URL" -o "$installed_path" 2>/dev/null || \
-        curl -fsSL --max-time 10 "${MIRROR_PREFIX}${SCRIPT_URL}" -o "$installed_path" 2>/dev/null || \
-        wget -qO "$installed_path" "$SCRIPT_URL" 2>/dev/null || true
-        chmod +x "$installed_path" 2>/dev/null || true
+    else
+        # 若通过 bash <(curl ...) 或 wget -qO- ... | bash 管道运行，始终拉取并原子覆盖升级本地脚本
+        local tmp_dl="/tmp/warp_manager.dl.$$"
+        if download_latest_script "$tmp_dl"; then
+            if install_script_atomically "$tmp_dl" "$installed_path"; then
+                restart_active_warp_daemons
+            fi
+            rm -f "$tmp_dl"
+        fi
     fi
 
     if [[ ! -f "/usr/local/bin/02" ]]; then
@@ -1670,7 +1856,7 @@ fi
 
 while true; do
     show_menu
-    if ! read -r -p "请选择操作 [0-13 / r]: " choice; then
+    if ! read -r -p "请选择操作 [0-13 / r / u]: " choice; then
         echo ""
         exit 0
     fi
@@ -1689,7 +1875,8 @@ while true; do
         12) manage_warp_plus ;;
         13) config_hy2_ai_routing ;;
         r|R) invalidate_status_cache ;;
+        u|U) update_manager_script ;;
         0)  clear; exit 0 ;;
-        *)  color_echo red "无效选项，请输入 0 到 13 之间的数字（或输入 r 刷新状态）"; read -r -p "按回车返回菜单..." ;;
+        *)  color_echo red "无效选项，请输入 0 到 13 之间的数字（或输入 r 刷新状态 / u 更新脚本）"; read -r -p "按回车返回菜单..." ;;
     esac
 done
